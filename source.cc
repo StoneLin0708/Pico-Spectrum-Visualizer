@@ -15,6 +15,8 @@ constexpr uint Q_BITS = 14;
 constexpr uint32_t Q_SCALE = 1 << Q_BITS;
 constexpr uint SAMPLE_RATE = 20000;
 constexpr uint PRE_SCALE = 8;
+constexpr float ALPHA_FLOAT = 0.2f;
+constexpr int32_t ALPHA_Q = (int32_t) (ALPHA_FLOAT * (1 << Q_BITS));
 
 struct ADCBuffer {
     std::array<int32_t, BUFFER_SIZE> samples;
@@ -54,28 +56,27 @@ bool sample_timer_callback(repeating_timer_t *rt)
     return true;
 }
 
-static inline int32_t fixed_mul(int32_t a, int32_t b)
+static constexpr inline auto fixed_mul(auto a, int64_t b)
 {
     return (a >> (Q_BITS / 2)) * (b >> (Q_BITS / 2));
 }
 
-int32_t goertzel_fixed(
-    const std::array<int32_t, BUFFER_SIZE> &samples, uint start_index, int32_t coeff_f
-)
+template <typename LED>
+int32_t goertzel_fixed(LED &led, const std::array<int32_t, BUFFER_SIZE> &samples, uint start_index)
 {
     int64_t s_prev = 0;
     int64_t s_prev2 = 0;
 
     for (uint i = 0; i < BUFFER_SIZE; i++) {
         const auto sample = samples[(start_index + i) % BUFFER_SIZE];
-        int64_t s = sample + fixed_mul(coeff_f, s_prev) - s_prev2;
+        auto s = sample + fixed_mul(LED::coeff, s_prev) - s_prev2;
         s_prev2 = s_prev;
         s_prev = s;
     }
     s_prev /= BUFFER_SIZE;
     s_prev2 /= BUFFER_SIZE;
-    int64_t power = fixed_mul(s_prev2, s_prev2) + fixed_mul(s_prev, s_prev) -
-                    fixed_mul(fixed_mul(coeff_f, s_prev), s_prev2);
+    auto power = fixed_mul(s_prev2, s_prev2) + fixed_mul(s_prev, s_prev) -
+                 fixed_mul(fixed_mul(LED::coeff, s_prev), s_prev2);
 
     return std::sqrt(std::max<int64_t>(power, 0)) * (1 << PRE_SCALE);
 }
@@ -88,6 +89,16 @@ inline constexpr int32_t compute_coefficient_q15(float freq, uint sample_rate)
     return (int32_t) (coeff_f * Q_SCALE);
 }
 
+template <uint PIN, uint FREQ_INT>
+struct LED {
+    static constexpr uint pin = PIN;
+    static constexpr float freq = (float) FREQ_INT;
+    static constexpr int32_t coeff = compute_coefficient_q15(freq, SAMPLE_RATE);
+    uint slice;
+    uint channel;
+    int32_t smoothed_mag_q = 0;
+};
+
 int main()
 {
     stdio_init_all();
@@ -96,28 +107,24 @@ int main()
     adc_gpio_init(29);
     adc_select_input(3);
 
-    struct LED {
-        uint pin;
-        float freq;
-        uint slice;
-        uint channel;
-        int32_t coeff;
-        float smoothed_mag = 0.0f;
-    };
-    std::array<LED, 3> leds{LED{1, 150.0f}, LED{0, 800.0f}, LED{2, 1200.0f}};
-    for (auto &led : leds) {
+    LED<1, 150> led1;
+    LED<0, 800> led2;
+    LED<2, 1200> led3;
+
+    auto setup_led = [](auto &led) {
         gpio_set_function(led.pin, GPIO_FUNC_PWM);
         led.slice = pwm_gpio_to_slice_num(led.pin);
         led.channel = pwm_gpio_to_channel(led.pin);
         pwm_set_wrap(led.slice, 65535);
         pwm_set_enabled(led.slice, true);
-        led.coeff = compute_coefficient_q15(led.freq, SAMPLE_RATE);
-    }
+    };
+
+    setup_led(led1);
+    setup_led(led2);
+    setup_led(led3);
 
     repeating_timer_t timer;
     add_repeating_timer_us(-1000000LL / SAMPLE_RATE, sample_timer_callback, nullptr, &timer);
-
-    constexpr float ALPHA = 0.2f;
 
     auto start_time = get_absolute_time();
     uint update_count = 0;
@@ -130,25 +137,28 @@ int main()
 
             auto compute_start = get_absolute_time();
 
-            for (auto &led : leds) {
-                auto mag = (float) goertzel_fixed(adc_buffer.samples, start_index, led.coeff);
+            auto process_led = [&](auto &led) {
+                auto mag = (int32_t) goertzel_fixed(led, adc_buffer.samples, start_index);
 
-                // if (update_count % 16 == 0)
-                //     printf("LED %d: Frequency: %.1f Hz, Magnitude: %.2f\n", led.pin, led.freq,
-                //     mag);
+                int32_t diff = mag - led.smoothed_mag_q;
+                led.smoothed_mag_q += (ALPHA_Q * diff) >> Q_BITS;
 
-                led.smoothed_mag += ALPHA * (mag - led.smoothed_mag);
-
-                if (led.smoothed_mag > 3000.0f) {
+                if (led.smoothed_mag_q > 3000) {
                     pwm_set_chan_level(
                         led.slice,
                         led.channel,
-                        std::min<uint16_t>(65535, (uint16_t) led.smoothed_mag)
+                        std::min<uint16_t>(
+                            65535, (uint16_t) std::max<int32_t>(0, led.smoothed_mag_q)
+                        )
                     );
                 } else {
                     pwm_set_chan_level(led.slice, led.channel, 0);
                 }
-            }
+            };
+
+            process_led(led1);
+            process_led(led2);
+            process_led(led3);
 
             auto now = get_absolute_time();
             auto compute_time = absolute_time_diff_us(compute_start, now);
