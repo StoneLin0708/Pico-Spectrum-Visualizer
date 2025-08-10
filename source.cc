@@ -13,35 +13,40 @@ constexpr uint HOP_SIZE = 200;
 constexpr uint Q_BITS = 14;
 constexpr uint32_t Q_SCALE = 1 << Q_BITS;
 constexpr uint SAMPLE_RATE = 20000;
+constexpr uint PRE_SCALE = 8;
 
 struct ADCBuffer {
-    std::array<int16_t, BUFFER_SIZE> samples;
+    std::array<int32_t, BUFFER_SIZE> samples;
     uint write_index = 0;
     std::atomic<uint> new_samples = 0;
+    int32_t x_prev = 0;
+    int32_t y_prev = 0;
 };
 
 ADCBuffer adc_buffer;
 
+constexpr int32_t compute_hpf_alpha(float fc, uint sample_rate, uint q_bits)
+{
+    float alpha_f =
+        (1.0f / (2.0f * M_PI * fc)) / ((1.0f / (float) sample_rate) + (1.0f / (2.0f * M_PI * fc)));
+    return (int32_t) (alpha_f * (1 << q_bits));
+}
+
 bool sample_timer_callback(repeating_timer_t *rt)
 {
-    static int32_t x_prev = 0;
-    static int32_t y_prev = 0;
+    const int32_t raw = adc_read() >> 1;
 
-    int32_t raw = adc_read() >> 1;
-    if (raw <= 128) raw = 0;
-
-    // High-pass filter
     constexpr float fc = 100.0f;
-    constexpr float alpha_f =
-        (1.0f / (2.0f * M_PI * fc)) / ((1.0f / (float) SAMPLE_RATE) + (1.0f / (2.0f * M_PI * fc)));
     constexpr int HP_Q = 15;
-    constexpr int32_t alpha_q15 = (int32_t) (alpha_f * (1 << HP_Q));
+    constexpr int32_t alpha_q15 = compute_hpf_alpha(fc, SAMPLE_RATE, HP_Q);
 
-    int32_t y = ((alpha_q15 * (y_prev + raw - x_prev)) >> HP_Q);
-    x_prev = raw;
-    y_prev = y;
+    const int32_t y = ((alpha_q15 * (adc_buffer.y_prev + raw - adc_buffer.x_prev)) >> HP_Q);
+    adc_buffer.x_prev = raw;
+    adc_buffer.y_prev = y;
 
-    adc_buffer.samples[adc_buffer.write_index] = (int16_t) y;
+    const int32_t y_fixed = (int32_t) (y) * (1 << (Q_BITS - PRE_SCALE));
+
+    adc_buffer.samples[adc_buffer.write_index] = y_fixed;
     adc_buffer.write_index = (adc_buffer.write_index + 1) % BUFFER_SIZE;
     adc_buffer.new_samples++;
 
@@ -50,21 +55,19 @@ bool sample_timer_callback(repeating_timer_t *rt)
 
 static inline int32_t fixed_mul(int32_t a, int32_t b)
 {
-    return (a >> (Q_BITS / 2 - 2)) * (b >> (Q_BITS / 2 - 2)) >> 4;
+    return (a >> (Q_BITS / 2)) * (b >> (Q_BITS / 2));
 }
 
 int32_t goertzel_fixed(
-    const std::array<int16_t, BUFFER_SIZE> &samples, uint start_index, int32_t coeff_f
+    const std::array<int32_t, BUFFER_SIZE> &samples, uint start_index, int32_t coeff_f
 )
 {
     int64_t s_prev = 0;
     int64_t s_prev2 = 0;
-    constexpr uint pre_scale = 8;
 
     for (uint i = 0; i < BUFFER_SIZE; i++) {
-        auto sample = samples[(start_index + i) % BUFFER_SIZE];
-        int64_t v_fixed = ((int32_t) (sample) * (1 << (Q_BITS - pre_scale)));
-        int64_t s = v_fixed + fixed_mul(coeff_f, s_prev) - s_prev2;
+        const auto sample = samples[(start_index + i) % BUFFER_SIZE];
+        int64_t s = sample + fixed_mul(coeff_f, s_prev) - s_prev2;
         s_prev2 = s_prev;
         s_prev = s;
     }
@@ -73,7 +76,7 @@ int32_t goertzel_fixed(
     int64_t power = fixed_mul(s_prev2, s_prev2) + fixed_mul(s_prev, s_prev) -
                     fixed_mul(fixed_mul(coeff_f, s_prev), s_prev2);
 
-    return std::sqrt(std::max<int64_t>(power, 0)) * (1 << pre_scale);
+    return std::sqrt(std::max<int64_t>(power, 0)) * (1 << PRE_SCALE);
 }
 
 
