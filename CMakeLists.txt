@@ -6,7 +6,7 @@ project(my_project C CXX ASM)
 pico_sdk_init()
 
 add_executable(PicoTest source.cc)
- 
+
 # Link the Project to an extra library (pico_stdlib)
 target_link_libraries(PicoTest
     pico_stdlib

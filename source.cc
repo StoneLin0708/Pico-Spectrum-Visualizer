@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "gcem/include/gcem.hpp"
 #include "hardware/adc.h"
 #include "hardware/pwm.h"
 #include "pico/stdlib.h"
@@ -79,12 +80,11 @@ int32_t goertzel_fixed(
     return std::sqrt(std::max<int64_t>(power, 0)) * (1 << PRE_SCALE);
 }
 
-
-inline int32_t compute_coefficient_q15(float freq, uint sample_rate)
+inline constexpr int32_t compute_coefficient_q15(float freq, uint sample_rate)
 {
     float k = 0.5f + (BUFFER_SIZE * freq) / sample_rate;
     float omega = (2.0f * (float) M_PI * k) / BUFFER_SIZE;
-    float coeff_f = 2.0f * cosf(omega);
+    float coeff_f = 2.0f * gcem::cos(omega);
     return (int32_t) (coeff_f * Q_SCALE);
 }
 
@@ -105,7 +105,6 @@ int main()
         float smoothed_mag = 0.0f;
     };
     std::array<LED, 3> leds{LED{1, 150.0f}, LED{0, 800.0f}, LED{2, 1200.0f}};
-
     for (auto &led : leds) {
         gpio_set_function(led.pin, GPIO_FUNC_PWM);
         led.slice = pwm_gpio_to_slice_num(led.pin);
