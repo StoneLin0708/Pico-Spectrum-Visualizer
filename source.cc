@@ -39,7 +39,7 @@ bool sample_timer_callback(repeating_timer_t *rt)
 {
     const int32_t raw = adc_read() >> 1;
 
-    constexpr float fc = 100.0f;
+    constexpr float fc = 80.0f;
     constexpr int HP_Q = 15;
     constexpr int32_t alpha_q15 = compute_hpf_alpha(fc, SAMPLE_RATE, HP_Q);
 
@@ -61,22 +61,24 @@ static constexpr inline auto fixed_mul(auto a, int64_t b)
     return (a >> (Q_BITS / 2)) * (b >> (Q_BITS / 2));
 }
 
-template <typename LED>
-int32_t goertzel_fixed(LED &led, const std::array<int32_t, BUFFER_SIZE> &samples, uint start_index)
+template <typename Color>
+int32_t goertzel_fixed(
+    Color &color, const std::array<int32_t, BUFFER_SIZE> &samples, uint start_index
+)
 {
     int64_t s_prev = 0;
     int64_t s_prev2 = 0;
 
     for (uint i = 0; i < BUFFER_SIZE; i++) {
         const auto sample = samples[(start_index + i) % BUFFER_SIZE];
-        auto s = sample + fixed_mul(LED::coeff, s_prev) - s_prev2;
+        auto s = sample + fixed_mul(Color::coeff, s_prev) - s_prev2;
         s_prev2 = s_prev;
         s_prev = s;
     }
     s_prev /= BUFFER_SIZE;
     s_prev2 /= BUFFER_SIZE;
     auto power = fixed_mul(s_prev2, s_prev2) + fixed_mul(s_prev, s_prev) -
-                 fixed_mul(fixed_mul(LED::coeff, s_prev), s_prev2);
+                 fixed_mul(fixed_mul(Color::coeff, s_prev), s_prev2);
 
     return std::sqrt(std::max<int64_t>(power, 0)) * (1 << PRE_SCALE);
 }
@@ -89,14 +91,18 @@ inline constexpr int32_t compute_coefficient_q15(float freq, uint sample_rate)
     return (int32_t) (coeff_f * Q_SCALE);
 }
 
-template <uint PIN, uint FREQ_INT>
-struct LED {
-    static constexpr uint pin = PIN;
+template <uint FREQ_INT>
+struct Color {
     static constexpr float freq = (float) FREQ_INT;
     static constexpr int32_t coeff = compute_coefficient_q15(freq, SAMPLE_RATE);
+    int32_t smoothed_mag_q = 0;
+};
+
+template <uint PIN>
+struct LED {
+    static constexpr uint pin = PIN;
     uint slice;
     uint channel;
-    int32_t smoothed_mag_q = 0;
 };
 
 int main()
@@ -107,9 +113,16 @@ int main()
     adc_gpio_init(29);
     adc_select_input(3);
 
-    LED<1, 150> led1;
-    LED<0, 800> led2;
-    LED<2, 1200> led3;
+    LED<0> led_r;
+    LED<1> led_g;
+    LED<2> led_b;
+
+    Color<150> color_r;   // Red
+    Color<300> color_rg;  // Red+Green
+    Color<440> color_g;   // Green
+    Color<554> color_gb;  // Green+Blue
+    Color<659> color_b;   // Blue
+    Color<830> color_rb;  // Red+Blue
 
     auto setup_led = [](auto &led) {
         gpio_set_function(led.pin, GPIO_FUNC_PWM);
@@ -119,9 +132,9 @@ int main()
         pwm_set_enabled(led.slice, true);
     };
 
-    setup_led(led1);
-    setup_led(led2);
-    setup_led(led3);
+    setup_led(led_r);
+    setup_led(led_g);
+    setup_led(led_b);
 
     repeating_timer_t timer;
     add_repeating_timer_us(-1000000LL / SAMPLE_RATE, sample_timer_callback, nullptr, &timer);
@@ -137,28 +150,41 @@ int main()
 
             auto compute_start = get_absolute_time();
 
-            auto process_led = [&](auto &led) {
-                auto mag = (int32_t) goertzel_fixed(led, adc_buffer.samples, start_index);
+            auto process_color = [&](auto &color) {
+                auto mag = (int32_t) goertzel_fixed(color, adc_buffer.samples, start_index);
+                int32_t diff = mag - color.smoothed_mag_q;
+                color.smoothed_mag_q += (ALPHA_Q * diff) >> Q_BITS;
+            };
 
-                int32_t diff = mag - led.smoothed_mag_q;
-                led.smoothed_mag_q += (ALPHA_Q * diff) >> Q_BITS;
+            process_color(color_r);
+            process_color(color_g);
+            process_color(color_b);
+            process_color(color_rb);
+            process_color(color_rg);
+            process_color(color_gb);
 
-                if (led.smoothed_mag_q > 3000) {
+            auto set_led = [](auto &led, int32_t value) {
+                if (value > 3000) {
                     pwm_set_chan_level(
                         led.slice,
                         led.channel,
-                        std::min<uint16_t>(
-                            65535, (uint16_t) std::max<int32_t>(0, led.smoothed_mag_q)
-                        )
+                        std::min<uint16_t>(65535, (uint16_t) std::max<int32_t>(0, value))
                     );
                 } else {
                     pwm_set_chan_level(led.slice, led.channel, 0);
                 }
             };
 
-            process_led(led1);
-            process_led(led2);
-            process_led(led3);
+            int32_t final_r = color_r.smoothed_mag_q + (color_rb.smoothed_mag_q >> 1) +
+                              (color_rg.smoothed_mag_q >> 1);
+            int32_t final_g = color_g.smoothed_mag_q + (color_rg.smoothed_mag_q >> 1) +
+                              (color_gb.smoothed_mag_q >> 1);
+            int32_t final_b = color_b.smoothed_mag_q + (color_rb.smoothed_mag_q >> 1) +
+                              (color_gb.smoothed_mag_q >> 1);
+
+            set_led(led_r, final_r >> 1);
+            set_led(led_g, final_g >> 1);
+            set_led(led_b, final_b >> 1);
 
             auto now = get_absolute_time();
             auto compute_time = absolute_time_diff_us(compute_start, now);
