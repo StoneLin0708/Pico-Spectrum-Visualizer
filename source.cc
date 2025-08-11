@@ -39,7 +39,7 @@ bool sample_timer_callback(repeating_timer_t *rt)
 {
     const int32_t raw = adc_read() >> 1;
 
-    constexpr float fc = 80.0f;
+    constexpr float fc = 10.0f;
     constexpr int HP_Q = 15;
     constexpr int32_t alpha_q15 = compute_hpf_alpha(fc, SAMPLE_RATE, HP_Q);
 
@@ -117,12 +117,12 @@ int main()
     LED<1> led_g;
     LED<2> led_b;
 
-    Color<150> color_r;   // Red
-    Color<300> color_rg;  // Red+Green
-    Color<440> color_g;   // Green
-    Color<554> color_gb;  // Green+Blue
-    Color<659> color_b;   // Blue
-    Color<830> color_rb;  // Red+Blue
+    Color<120> color_r;    // Red
+    Color<320> color_rg;   // Red+Green
+    Color<440> color_g;    // Green
+    Color<554> color_gb;   // Green+Blue
+    Color<900> color_b;    // Blue
+    Color<1200> color_rb;  // Red+Blue
 
     auto setup_led = [](auto &led) {
         gpio_set_function(led.pin, GPIO_FUNC_PWM);
